@@ -3,3 +3,6 @@ consolidate-commits = true
 pre-release-commit-message = "(cargo-release) Bump version"
 tag = false
 publish = false
+
+# Update the MODULE.bazel.lock file before creating the bump commit
+pre-release-hook = ["sh", "-c", '[ "$DRY_RUN" = "true" ] || bazel mod deps --lockfile_mode=update']

@@ -78,7 +78,7 @@ file-format = { version = "0.29.0", features = ["reader"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"], optional = true }
 lazy_static = "1.5.0"
 luhn = "1.0.1"
-qrcode = "0.14.1"
+qrcode = "0.15.0"
 rand = "0.10"
 regex-lite = "0.1.6"
 rmp-serde = "1.3.0"

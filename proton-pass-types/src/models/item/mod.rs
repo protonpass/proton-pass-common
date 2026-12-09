@@ -246,14 +246,36 @@ impl ItemData {
             }
             "urls" => {
                 // Split by comma and trim whitespace
-                login.urls = field_value
+                let new_urls: Vec<String> = field_value
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
                     .collect();
+                Self::sync_autofill_urls(login, &new_urls);
+                login.urls = new_urls;
                 true
             }
             _ => false,
+        }
+    }
+
+    fn sync_autofill_urls(login: &mut LoginItem, new_urls: &[String]) {
+        if login.autofill_urls.is_empty() {
+            return;
+        }
+
+        let old_urls = &login.urls;
+        login
+            .autofill_urls
+            .retain(|autofill| !old_urls.contains(&autofill.url) || new_urls.contains(&autofill.url));
+
+        for url in new_urls {
+            if !old_urls.contains(url) && !login.autofill_urls.iter().any(|autofill| &autofill.url == url) {
+                login.autofill_urls.push(AutofillUrl {
+                    url: url.clone(),
+                    mode: AutofillUrlMode::Default,
+                });
+            }
         }
     }
 
@@ -2564,6 +2586,127 @@ mod tests {
             );
             assert_eq!(login.autofill_urls[0].url, "https://new.example.com");
             assert_eq!(login.autofill_urls[0].mode, AutofillUrlMode::Exact);
+        } else {
+            panic!("Expected Login content");
+        }
+    }
+
+    fn autofill(url: &str, mode: AutofillUrlMode) -> AutofillUrl {
+        AutofillUrl {
+            url: url.to_string(),
+            mode,
+        }
+    }
+
+    fn login_with_urls(urls: &[&str], autofill_urls: Vec<AutofillUrl>) -> ItemData {
+        create_test_item_data(ItemContent::Login(LoginItem {
+            email: "test@example.com".to_string(),
+            username: "testuser".to_string(),
+            password: "password123".to_string(),
+            urls: urls.iter().map(|u| u.to_string()).collect(),
+            totp_uri: "".to_string(),
+            passkeys: vec![],
+            autofill_urls,
+        }))
+    }
+
+    #[test]
+    fn test_update_urls_syncs_existing_autofill_urls() {
+        let original_item = login_with_urls(
+            &["https://keep.example.com", "https://old.example.com"],
+            vec![
+                autofill("https://keep.example.com", AutofillUrlMode::Exact),
+                autofill("https://old.example.com", AutofillUrlMode::Default),
+            ],
+        );
+        let original_bytes = original_item.clone().serialize().unwrap();
+
+        let mut updated_item = original_item.clone();
+        let result = updated_item
+            .update_field("urls", "https://keep.example.com, https://new.example.com")
+            .unwrap();
+        assert_eq!(result, UpdateFieldResult::FieldUpdated);
+
+        let updated_bytes = ItemData::perform_update(&original_bytes, &updated_item).unwrap();
+        let final_item = ItemData::deserialize(&updated_bytes).unwrap();
+
+        if let ItemContent::Login(login) = final_item.content {
+            assert_eq!(login.urls, vec!["https://keep.example.com", "https://new.example.com"]);
+            assert_eq!(
+                login.autofill_urls,
+                vec![
+                    autofill("https://keep.example.com", AutofillUrlMode::Exact),
+                    autofill("https://new.example.com", AutofillUrlMode::Default),
+                ]
+            );
+        } else {
+            panic!("Expected Login content");
+        }
+    }
+
+    #[test]
+    fn test_update_urls_keeps_autofill_only_entries() {
+        let mut item = login_with_urls(
+            &["https://old.example.com"],
+            vec![
+                autofill("https://old.example.com", AutofillUrlMode::Default),
+                autofill("https://autofill-only.example.com", AutofillUrlMode::StartWith),
+            ],
+        );
+
+        item.update_field("urls", "https://new.example.com").unwrap();
+
+        if let ItemContent::Login(login) = item.content {
+            assert_eq!(
+                login.autofill_urls,
+                vec![
+                    autofill("https://autofill-only.example.com", AutofillUrlMode::StartWith),
+                    autofill("https://new.example.com", AutofillUrlMode::Default),
+                ]
+            );
+        } else {
+            panic!("Expected Login content");
+        }
+    }
+
+    #[test]
+    fn test_update_urls_does_not_duplicate_autofill_entry_already_present() {
+        let mut item = login_with_urls(
+            &["https://old.example.com"],
+            vec![
+                autofill("https://old.example.com", AutofillUrlMode::Default),
+                autofill("https://new.example.com", AutofillUrlMode::Never),
+            ],
+        );
+
+        item.update_field("urls", "https://new.example.com").unwrap();
+
+        if let ItemContent::Login(login) = item.content {
+            assert_eq!(
+                login.autofill_urls,
+                vec![autofill("https://new.example.com", AutofillUrlMode::Never)]
+            );
+        } else {
+            panic!("Expected Login content");
+        }
+    }
+
+    #[test]
+    fn test_update_urls_with_empty_autofill_urls_migrates_full_list() {
+        let mut item = login_with_urls(&["https://a.example.com", "https://b.example.com"], vec![]);
+
+        item.update_field("urls", "https://b.example.com, https://c.example.com")
+            .unwrap();
+
+        let final_item = ItemData::deserialize(&item.serialize().unwrap()).unwrap();
+        if let ItemContent::Login(login) = final_item.content {
+            assert_eq!(
+                login.autofill_urls,
+                vec![
+                    autofill("https://b.example.com", AutofillUrlMode::Default),
+                    autofill("https://c.example.com", AutofillUrlMode::Default),
+                ]
+            );
         } else {
             panic!("Expected Login content");
         }

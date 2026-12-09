@@ -872,7 +872,7 @@ dependencies = [
 [[package]]
 name = "credential-exchange-format"
 version = "0.4.0"
-source = "git+https://github.com/cquintana92/credential-exchange?rev=16a7beefc8799d53d9c8feee245ffc53307bd96f#16a7beefc8799d53d9c8feee245ffc53307bd96f"
+source = "git+https://github.com/bitwarden/credential-exchange?rev=67910ee37b46d7c2da578a60320ab810153f1799#67910ee37b46d7c2da578a60320ab810153f1799"
 dependencies = [
  "data-encoding",
  "jiff",
@@ -883,7 +883,7 @@ dependencies = [
 [[package]]
 name = "credential-exchange-protocol"
 version = "0.4.0"
-source = "git+https://github.com/cquintana92/credential-exchange?rev=16a7beefc8799d53d9c8feee245ffc53307bd96f#16a7beefc8799d53d9c8feee245ffc53307bd96f"
+source = "git+https://github.com/bitwarden/credential-exchange?rev=67910ee37b46d7c2da578a60320ab810153f1799#67910ee37b46d7c2da578a60320ab810153f1799"
 dependencies = [
  "credential-exchange-format",
  "jose-jwk",

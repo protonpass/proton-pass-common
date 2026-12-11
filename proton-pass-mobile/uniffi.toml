@@ -1,6 +1,7 @@
 [bindings.kotlin]
 package_name = "proton.android.pass.commonrust"
 cdylib_name = "proton_pass_common_mobile"
+java_8_compatible = true
 
 [bindings.swift]
 module_name = "RustFramework"

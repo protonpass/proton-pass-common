@@ -7,6 +7,7 @@ generate_serializable_types = true
 [bindings.kotlin]
 package_name = "proton.android.authenticator.commonrust"
 cdylib_name = "proton_authenticator_common_mobile"
+java_8_compatible = true
 
 [bindings.kotlin.external_packages]
 proton_authenticator = "proton.android.authenticator"

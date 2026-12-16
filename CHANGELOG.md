@@ -2,6 +2,11 @@
 
 ### Features :tada:
 
+- pass-common: add the `Folder` share target type
+- pass-common: in `visible_share_ids`, a hidden folder share hides its folder only, no longer its whole vault
+- pass-common: `best_share` returns the share to act through on a vault, folder or item, given the target's parent folders
+- pass-web, pass-mobile: expose `best_share` as `get_best_share`
+
 ### Fixes :bug:
 
 ## 2.4.2

@@ -1,4 +1,14 @@
+//! A user can reach the same content through several shares: a vault share, folder shares, item shares,
+//! each possibly received twice (direct and group invites). Two questions, two functions:
+//! - `visible_share_ids`: which shares to list. One per target, minus the item and folder shares the vault share
+//!   already covers with at least the same role. A folder share does not mask the item shares inside it.
+//!   Takes only the shares, no folder tree.
+//!   With `filter_hidden`, a hidden vault share hides its whole vault, a hidden folder or item share only its target.
+//! - `best_share`: which share to act through on one vault, folder or item. The best role among the shares
+//!   that reach it, then the widest. Hidden shares count. Takes the target's parent folders, called on demand.
+
 use proton_pass_derive::ffi_type;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 #[ffi_type(only_web)]
@@ -21,6 +31,7 @@ pub struct Share {
 pub enum TargetType {
     Vault,
     Item,
+    Folder,
 }
 
 const ROLE_MANAGER: &str = "1";
@@ -30,11 +41,35 @@ const ROLE_READ: &str = "3";
 const FLAG_HIDDEN: u16 = 0x1;
 
 fn role_priority(role: &str) -> u8 {
-    match role.to_ascii_uppercase().as_str() {
+    match role {
         ROLE_MANAGER => 3,
         ROLE_WRITE => 2,
         ROLE_READ => 1,
         _ => 0,
+    }
+}
+
+fn is_hidden(share: &Share) -> bool {
+    (share.flags & FLAG_HIDDEN) == FLAG_HIDDEN
+}
+
+/// Between two shares of the same target, the higher rank wins. Fields compare in declaration order.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ShareRank {
+    /// A group share can carry the owner flag when only the vault id matches: only a direct share counts.
+    is_vault_owner_share: bool,
+    role: u8,
+    is_direct_share: bool,
+    /// The oldest share wins: a smaller create time ranks higher.
+    older: Reverse<u32>,
+}
+
+fn rank(share: &Share) -> ShareRank {
+    ShareRank {
+        is_vault_owner_share: share.user_is_vault_owner && !share.is_group_share,
+        role: role_priority(&share.role),
+        is_direct_share: !share.is_group_share,
+        older: Reverse(share.create_time),
     }
 }
 
@@ -45,21 +80,22 @@ struct ShareTriplet<'a> {
     target_id: &'a str,
 }
 
+/// The shares whose content the user sees: one per target, minus the item and folder shares the vault share
+/// already covers with at least the same role. A folder share does not mask the item shares inside it.
 pub fn visible_share_ids(shares: &[Share], filter_hidden: bool) -> Vec<&str> {
-    // Deduplicate per (vault_id, target_type, target_id)
-    let mut best_per_triplet: HashMap<ShareTriplet, &Share> = HashMap::new();
-    let mut hidden_vaults: HashSet<&str> = HashSet::new();
+    // 1. A hidden vault share hides its whole vault.
+    let hidden_vaults: HashSet<&str> = shares
+        .iter()
+        .filter(|share| filter_hidden && is_hidden(share) && share.target_type == TargetType::Vault)
+        .map(|share| share.vault_id.as_str())
+        .collect();
 
-    if filter_hidden {
-        for share in shares {
-            if (share.flags & FLAG_HIDDEN) == FLAG_HIDDEN {
-                hidden_vaults.insert(&share.vault_id);
-            }
-        }
-    }
+    // 2. Several shares can reach the same target (direct and group invites): keep the best ranked one.
+    let mut best_per_triplet: HashMap<ShareTriplet, &Share> = HashMap::new();
+    let mut hidden_targets: HashSet<ShareTriplet> = HashSet::new();
 
     for share in shares {
-        if hidden_vaults.contains(&share.vault_id.as_str()) {
+        if hidden_vaults.contains(share.vault_id.as_str()) {
             continue;
         }
         let key = ShareTriplet {
@@ -67,70 +103,100 @@ pub fn visible_share_ids(shares: &[Share], filter_hidden: bool) -> Vec<&str> {
             target_type: &share.target_type,
             target_id: &share.target_id,
         };
-        best_per_triplet
-            .entry(key)
-            .and_modify(|existing| {
-                // We always give priority to the share of the owner of the vault.
-                // Checking also that the share is not group since clients may assign owner if just the vault id matches.
-                if share.user_is_vault_owner && !share.is_group_share {
-                    *existing = share;
-                    return;
-                }
-                if existing.user_is_vault_owner && !existing.is_group_share {
-                    // If existing is already vault owner no need to check for anything else
-                    return;
-                }
-                let share_role_prio = role_priority(&share.role);
-                let existing_role_prio = role_priority(&existing.role);
-                if share_role_prio > existing_role_prio {
-                    //If the share has higher prio we just keep it
-                    *existing = share;
-                    return;
-                }
-                if share_role_prio == existing_role_prio {
-                    if existing.is_group_share && !share.is_group_share {
-                        // If the exiting is a group one but the new one is not, keep the new one
-                        *existing = share;
-                    }
-                    if share.create_time < existing.create_time && existing.is_group_share == share.is_group_share {
-                        // If it's an older share keep it and both have the same group share property.
-                        // If it's different we only want to look at the previous case
-                        *existing = share;
-                    }
-                }
-            })
-            .or_insert_with(|| share);
-    }
-
-    // Build lookup by vault_id for vault shares
-    let mut vault_role_priorities: HashMap<&String, u8> = HashMap::new();
-    for share in best_per_triplet.values() {
-        if share.target_type == TargetType::Vault {
-            vault_role_priorities.insert(&share.vault_id, role_priority(&share.role));
+        if filter_hidden && is_hidden(share) {
+            hidden_targets.insert(key);
+            continue;
+        }
+        let best = best_per_triplet.entry(key).or_insert(share);
+        if rank(share) > rank(best) {
+            *best = share;
         }
     }
 
-    // Apply vault vs non-vault visibility rules
-    let mut visible: Vec<&str> = Vec::new();
+    // Any other hidden share hides its target only, whichever share of it ranks best.
+    best_per_triplet.retain(|key, _| !hidden_targets.contains(key));
 
-    for share in best_per_triplet.values() {
-        if share.target_type == TargetType::Vault {
-            // Always keep vault shares
-            visible.push(&share.share_id);
-        } else if let Some(&vault_role_prio) = vault_role_priorities.get(&share.vault_id) {
-            let share_role_prio = role_priority(&share.role);
-            if share_role_prio > vault_role_prio {
-                // Keep if share has more permissions
-                visible.push(&share.share_id);
-            }
-            // Otherwise skip (hidden by higher vault)
-        } else {
-            // No parent vault there. Keep it
-            visible.push(&share.share_id);
-        }
+    // 3. The role of the user's vault share, per vault.
+    let vault_roles: HashMap<&str, u8> = best_per_triplet
+        .values()
+        .filter(|share| share.target_type == TargetType::Vault)
+        .map(|share| (share.vault_id.as_str(), role_priority(&share.role)))
+        .collect();
+
+    // 4. Drop the narrower shares the vault share already covers with at least the same role.
+    best_per_triplet
+        .into_values()
+        .filter(|share| !is_masked_by_vault(share, &vault_roles))
+        .map(|share| share.share_id.as_str())
+        .collect()
+}
+
+/// A share narrower than its vault is masked when the user's vault share has at least the same role.
+fn is_masked_by_vault(share: &Share, vault_roles: &HashMap<&str, u8>) -> bool {
+    share.target_type != TargetType::Vault
+        && vault_roles
+            .get(share.vault_id.as_str())
+            .is_some_and(|&vault_role| role_priority(&share.role) <= vault_role)
+}
+
+/// The share to act through on a target. The best role wins, then the widest share.
+/// Hidden shares count: hiding a share does not remove its rights.
+/// `parent_folder_ids`: the folders containing the target, innermost first, the target excluded.
+/// Pass the longest chain known: a share on a folder above the cut is not found.
+pub fn best_share(
+    shares: &[Share],
+    vault_id: &str,
+    target_type: TargetType,
+    target_id: &str,
+    parent_folder_ids: &[String],
+) -> Option<String> {
+    shares
+        .iter()
+        // A share of another vault never reaches the target.
+        .filter(|share| share.vault_id == vault_id)
+        // Keep the shares that reach the target, with the depth of their target.
+        .filter_map(|share| share_depth(share, &target_type, target_id, parent_folder_ids).map(|depth| (share, depth)))
+        // Best role, then the widest share, then the usual tiebreak.
+        .max_by_key(|(share, depth)| BestShareKey {
+            role: role_priority(&share.role),
+            wider: Reverse(*depth),
+            rank: rank(share),
+        })
+        .map(|(share, _)| share.share_id.clone())
+}
+
+/// Between two shares reaching the same target, the higher key wins. Fields compare in declaration order.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct BestShareKey {
+    role: u8,
+    /// The widest share wins: a smaller depth ranks higher.
+    wider: Reverse<usize>,
+    rank: ShareRank,
+}
+
+/// How deep the share target sits, from the vault (0) down to the target itself. `None` when it does not reach it.
+fn share_depth(
+    share: &Share,
+    target_type: &TargetType,
+    target_id: &str,
+    parent_folder_ids: &[String],
+) -> Option<usize> {
+    // The share of the target itself is the narrowest.
+    if share.target_type == *target_type && share.target_id == target_id {
+        return Some(usize::MAX);
     }
-
-    visible
+    match share.target_type {
+        // The vault share is the widest.
+        TargetType::Vault => Some(0),
+        // A folder share reaches the target when its folder is in the chain.
+        // The outermost folder is 1, the innermost the deepest.
+        TargetType::Folder => parent_folder_ids
+            .iter()
+            .position(|id| *id == share.target_id)
+            .map(|index| parent_folder_ids.len() - index),
+        // An item share reaches only its own item, handled above.
+        TargetType::Item => None,
+    }
 }
 
 #[cfg(test)]
@@ -243,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_simple_return_for_all_types() {
-        for target_type in [TargetType::Vault, TargetType::Item] {
+        for target_type in [TargetType::Vault, TargetType::Item, TargetType::Folder] {
             let s = share_builder().target_type(target_type).build();
             let shares = [s];
             let out = visible_share_ids(&shares, false);
@@ -256,7 +322,7 @@ mod tests {
     fn test_disabled_filter_hidden_works() {
         // When filter_hidden is false, the hidden flag has no effect.
         // The manager share (hidden) wins over the read share (visible) on role priority.
-        for target_type in [TargetType::Vault, TargetType::Item] {
+        for target_type in [TargetType::Vault, TargetType::Item, TargetType::Folder] {
             let s_visible = share_builder()
                 .share_id("sv")
                 .target_type(target_type.clone())
@@ -278,33 +344,31 @@ mod tests {
 
     #[test]
     fn test_hidden_matches_all_shares_for_vault() {
-        // When a vault has a hidden share, all shares in that vault are filtered out.
-        for target_type in [TargetType::Vault, TargetType::Item] {
-            let s_hidden = share_builder()
-                .share_id("sh")
-                .vault_id("v1")
-                .target_type(target_type.clone())
-                .role(ROLE_MANAGER)
-                .flags(FLAG_HIDDEN)
-                .build();
-            let s_visible = share_builder()
-                .share_id("sv")
-                .vault_id("v1")
-                .target_type(target_type.clone())
-                .role(ROLE_READ)
-                .build();
-            let s_other = share_builder()
-                .share_id("so")
-                .vault_id("v2")
-                .target_type(target_type.clone())
-                .role(ROLE_READ)
-                .build();
-            let other_share_id = s_other.share_id.clone();
-            let shares = [s_visible, s_hidden, s_other];
-            let out = visible_share_ids(&shares, true);
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0], other_share_id);
-        }
+        // When a vault share is hidden, all shares in that vault are filtered out.
+        let s_hidden = share_builder()
+            .share_id("sh")
+            .vault_id("v1")
+            .target_type(TargetType::Vault)
+            .role(ROLE_MANAGER)
+            .flags(FLAG_HIDDEN)
+            .build();
+        let s_visible = share_builder()
+            .share_id("sv")
+            .vault_id("v1")
+            .target_type(TargetType::Vault)
+            .role(ROLE_READ)
+            .build();
+        let s_other = share_builder()
+            .share_id("so")
+            .vault_id("v2")
+            .target_type(TargetType::Vault)
+            .role(ROLE_READ)
+            .build();
+        let other_share_id = s_other.share_id.clone();
+        let shares = [s_visible, s_hidden, s_other];
+        let out = visible_share_ids(&shares, true);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], other_share_id);
     }
 
     #[test]
@@ -338,9 +402,47 @@ mod tests {
     }
 
     #[test]
+    fn test_hidden_folder_or_item_share_hides_only_its_target() {
+        // Every share of the hidden target is filtered out, the vault and the other targets stay.
+        for target_type in [TargetType::Folder, TargetType::Item] {
+            let vault = share_builder()
+                .share_id("vault_share")
+                .target_type(TargetType::Vault)
+                .target_id("v0")
+                .role(ROLE_READ)
+                .build();
+            let hidden_target = share_builder()
+                .share_id("hidden_target")
+                .target_type(target_type.clone())
+                .target_id("t0")
+                .role(ROLE_WRITE)
+                .flags(FLAG_HIDDEN)
+                .build();
+            let same_target_by_group = share_builder()
+                .share_id("same_target_by_group")
+                .target_type(target_type.clone())
+                .target_id("t0")
+                .role(ROLE_WRITE)
+                .group_share()
+                .build();
+            let other_target = share_builder()
+                .share_id("other_target")
+                .target_type(target_type.clone())
+                .target_id("t1")
+                .role(ROLE_WRITE)
+                .build();
+            let shares = [vault, hidden_target, same_target_by_group, other_target];
+            let out = visible_share_ids(&shares, true);
+            assert_eq!(out.len(), 2);
+            assert_contains(&out, "vault_share");
+            assert_contains(&out, "other_target");
+        }
+    }
+
+    #[test]
     fn test_shadow_target_with_worse_role() {
         // Only the highest-role share per (vault, target_type, target_id) is kept.
-        for target_type in [TargetType::Vault, TargetType::Item] {
+        for target_type in [TargetType::Vault, TargetType::Item, TargetType::Folder] {
             let role_tests = [
                 (ROLE_MANAGER, ROLE_WRITE),
                 (ROLE_MANAGER, ROLE_READ),
@@ -422,6 +524,76 @@ mod tests {
         let out = visible_share_ids(&shares, false);
         assert_eq!(out.len(), 2);
         assert_contains(&out, &vault_share_id);
+        assert_contains(&out, &item_share_id);
+    }
+
+    #[test]
+    fn test_vault_masks_folder_with_less_perms() {
+        // A folder share with equal or lower role than the vault share is hidden, like an item share.
+        let write_vault = share_builder()
+            .share_id("vault_share")
+            .target_type(TargetType::Vault)
+            .target_id("v0")
+            .role(ROLE_WRITE)
+            .build();
+        let write_folder = share_builder()
+            .share_id("folder_write")
+            .target_type(TargetType::Folder)
+            .target_id("f0")
+            .role(ROLE_WRITE)
+            .build();
+        let vault_share_id = write_vault.share_id.clone();
+        let shares = [write_vault, write_folder];
+        let out = visible_share_ids(&shares, false);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0], vault_share_id);
+    }
+
+    #[test]
+    fn test_vault_keeps_folder_with_more_perms() {
+        // A folder share with a higher role than the vault share is kept alongside the vault share.
+        let read_vault = share_builder()
+            .share_id("vault_share")
+            .target_type(TargetType::Vault)
+            .target_id("v0")
+            .role(ROLE_READ)
+            .build();
+        let manager_folder = share_builder()
+            .share_id("folder_manager")
+            .target_type(TargetType::Folder)
+            .target_id("f0")
+            .role(ROLE_MANAGER)
+            .build();
+        let vault_share_id = read_vault.share_id.clone();
+        let folder_share_id = manager_folder.share_id.clone();
+        let shares = [read_vault, manager_folder];
+        let out = visible_share_ids(&shares, false);
+        assert_eq!(out.len(), 2);
+        assert_contains(&out, &vault_share_id);
+        assert_contains(&out, &folder_share_id);
+    }
+
+    #[test]
+    fn test_folder_and_item_shares_do_not_dedupe_each_other() {
+        // Shares only compete within the same target type, even when the target ids match.
+        let folder = share_builder()
+            .share_id("folder_read")
+            .target_type(TargetType::Folder)
+            .target_id("t0")
+            .role(ROLE_READ)
+            .build();
+        let item = share_builder()
+            .share_id("item_manager")
+            .target_type(TargetType::Item)
+            .target_id("t0")
+            .role(ROLE_MANAGER)
+            .build();
+        let folder_share_id = folder.share_id.clone();
+        let item_share_id = item.share_id.clone();
+        let shares = [folder, item];
+        let out = visible_share_ids(&shares, false);
+        assert_eq!(out.len(), 2);
+        assert_contains(&out, &folder_share_id);
         assert_contains(&out, &item_share_id);
     }
 
@@ -642,5 +814,153 @@ mod tests {
         let out = visible_share_ids(&shares, false);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0], owner_share_id);
+    }
+
+    #[test]
+    fn test_best_share_prefers_the_higher_role() {
+        let read_vault = share_builder().share_id("vault_share").role(ROLE_READ).build();
+        let write_item = share_builder()
+            .share_id("item_share")
+            .target_type(TargetType::Item)
+            .target_id("i0")
+            .role(ROLE_WRITE)
+            .build();
+        let shares = [read_vault, write_item];
+        assert_eq!(
+            best_share(&shares, "v", TargetType::Item, "i0", &[]).as_deref(),
+            Some("item_share")
+        );
+
+        let write_vault = share_builder().share_id("vault_share").role(ROLE_WRITE).build();
+        let read_item = share_builder()
+            .share_id("item_share")
+            .target_type(TargetType::Item)
+            .target_id("i0")
+            .role(ROLE_READ)
+            .build();
+        let shares = [write_vault, read_item];
+        assert_eq!(
+            best_share(&shares, "v", TargetType::Item, "i0", &[]).as_deref(),
+            Some("vault_share")
+        );
+    }
+
+    #[test]
+    fn test_best_share_keeps_hidden_shares() {
+        let hidden_manager_vault = share_builder()
+            .share_id("vault_share")
+            .role(ROLE_MANAGER)
+            .flags(FLAG_HIDDEN)
+            .build();
+        let read_folder = share_builder()
+            .share_id("folder_share")
+            .target_type(TargetType::Folder)
+            .target_id("f0")
+            .role(ROLE_READ)
+            .build();
+        let shares = [hidden_manager_vault, read_folder];
+        assert_eq!(
+            best_share(&shares, "v", TargetType::Folder, "f0", &[]).as_deref(),
+            Some("vault_share")
+        );
+    }
+
+    #[test]
+    fn test_best_share_ignores_shares_that_do_not_reach_the_target() {
+        let read_vault = share_builder().share_id("vault_share").role(ROLE_READ).build();
+        let other_vault = share_builder()
+            .share_id("other_vault")
+            .vault_id("v1")
+            .role(ROLE_MANAGER)
+            .build();
+        let other_folder = share_builder()
+            .share_id("other_folder")
+            .target_type(TargetType::Folder)
+            .target_id("f1")
+            .role(ROLE_MANAGER)
+            .build();
+        // An item can have the same id as a folder in the same vault.
+        let item_with_folder_id = share_builder()
+            .share_id("item_share")
+            .target_type(TargetType::Item)
+            .target_id("f0")
+            .role(ROLE_MANAGER)
+            .build();
+        let shares = [read_vault, other_vault, other_folder, item_with_folder_id];
+        assert_eq!(
+            best_share(&shares, "v", TargetType::Folder, "f0", &[]).as_deref(),
+            Some("vault_share")
+        );
+    }
+
+    #[test]
+    fn test_best_share_is_none_when_no_share_reaches_the_target() {
+        let other_vault = share_builder().vault_id("v1").role(ROLE_MANAGER).build();
+        let other_item = share_builder()
+            .target_type(TargetType::Item)
+            .target_id("i1")
+            .role(ROLE_MANAGER)
+            .build();
+        let shares = [other_vault, other_item];
+        assert_eq!(best_share(&shares, "v", TargetType::Item, "i0", &[]), None);
+    }
+
+    #[test]
+    fn test_best_share_includes_folder_shares_on_the_parent_chain() {
+        // Item i0 sits in folder f1, itself in folder f0.
+        let parent_folder_ids = ["f1".to_owned(), "f0".to_owned()];
+        let read_vault = share_builder().share_id("vault_share").role(ROLE_READ).build();
+        let write_outer_folder = share_builder()
+            .share_id("outer_folder")
+            .target_type(TargetType::Folder)
+            .target_id("f0")
+            .role(ROLE_WRITE)
+            .build();
+        let manager_unrelated_folder = share_builder()
+            .share_id("unrelated_folder")
+            .target_type(TargetType::Folder)
+            .target_id("f2")
+            .role(ROLE_MANAGER)
+            .build();
+        let shares = [read_vault, write_outer_folder, manager_unrelated_folder];
+        assert_eq!(
+            best_share(&shares, "v", TargetType::Item, "i0", &parent_folder_ids).as_deref(),
+            Some("outer_folder")
+        );
+        assert_eq!(
+            best_share(&shares, "v", TargetType::Folder, "f1", &parent_folder_ids[1..]).as_deref(),
+            Some("outer_folder")
+        );
+    }
+
+    #[test]
+    fn test_best_share_prefers_the_wider_share_on_equal_role() {
+        // Item i0 sits in folder f1, itself in folder f0. Wider shares come first, so the input order cannot decide.
+        let parent_folder_ids = ["f1".to_owned(), "f0".to_owned()];
+        let vault = share_builder().share_id("vault_share").role(ROLE_WRITE).build();
+        let outer_folder = share_builder()
+            .share_id("outer_folder")
+            .target_type(TargetType::Folder)
+            .target_id("f0")
+            .role(ROLE_WRITE)
+            .build();
+        let inner_folder = share_builder()
+            .share_id("inner_folder")
+            .target_type(TargetType::Folder)
+            .target_id("f1")
+            .role(ROLE_WRITE)
+            .build();
+        let item = share_builder()
+            .share_id("item_share")
+            .target_type(TargetType::Item)
+            .target_id("i0")
+            .role(ROLE_WRITE)
+            .build();
+        let shares = [vault, outer_folder, inner_folder, item];
+        let best = |shares: &[Share]| best_share(shares, "v", TargetType::Item, "i0", &parent_folder_ids);
+        assert_eq!(best(&shares).as_deref(), Some("vault_share"));
+        assert_eq!(best(&shares[1..]).as_deref(), Some("outer_folder"));
+        assert_eq!(best(&shares[2..]).as_deref(), Some("inner_folder"));
+        assert_eq!(best(&shares[3..]).as_deref(), Some("item_share"));
     }
 }

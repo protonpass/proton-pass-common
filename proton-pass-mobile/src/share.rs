@@ -1,9 +1,10 @@
-use proton_pass_common::share::{Share as CommonShare, TargetType as CommonTargetType, visible_share_ids};
+use proton_pass_common::share::{Share as CommonShare, TargetType as CommonTargetType, best_share, visible_share_ids};
 
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum TargetType {
     Vault,
     Item,
+    Folder,
 }
 
 impl From<CommonTargetType> for TargetType {
@@ -11,6 +12,7 @@ impl From<CommonTargetType> for TargetType {
         match t {
             CommonTargetType::Vault => Self::Vault,
             CommonTargetType::Item => Self::Item,
+            CommonTargetType::Folder => Self::Folder,
         }
     }
 }
@@ -20,6 +22,7 @@ impl From<TargetType> for CommonTargetType {
         match t {
             TargetType::Vault => Self::Vault,
             TargetType::Item => Self::Item,
+            TargetType::Folder => Self::Folder,
         }
     }
 }
@@ -88,5 +91,23 @@ impl ShareOverrideCalculator {
             .into_iter()
             .map(|s| s.to_string())
             .collect()
+    }
+
+    pub fn get_best_share(
+        &self,
+        shares: Vec<Share>,
+        vault_id: String,
+        target_type: TargetType,
+        target_id: String,
+        parent_folder_ids: Vec<String>,
+    ) -> Option<String> {
+        let common_shares: Vec<CommonShare> = shares.into_iter().map(CommonShare::from).collect();
+        best_share(
+            &common_shares,
+            &vault_id,
+            CommonTargetType::from(target_type),
+            &target_id,
+            &parent_folder_ids,
+        )
     }
 }

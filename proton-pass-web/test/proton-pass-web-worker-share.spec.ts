@@ -1,6 +1,6 @@
 import {describe, expect, test} from "bun:test";
 
-import {get_visible_shares} from "./pkg/worker";
+import {get_best_share, get_visible_shares} from "./pkg/worker";
 
 describe("ProtonPassWeb WASM - Share", () => {
     test("Should return single share", () => {
@@ -272,5 +272,83 @@ describe("ProtonPassWeb WASM - Share", () => {
         expect(result).toContain("v3_item_admin");
         expect(result).not.toContain("v1_item_read");
     });
-});
 
+    test("Should accept folder shares and mask them under a vault share with the same role", () => {
+        const share = (share_id: string, target_type: "Vault" | "Folder", target_id: string, vault_id: string, role: string) => ({
+            share_id,
+            vault_id,
+            target_type,
+            target_id,
+            role,
+            permissions: 0,
+            flags: 0,
+            user_is_vault_owner: false,
+            is_group_share: false,
+            create_time: 0,
+        });
+
+        const shares = [
+            share("v1_write", "Vault", "vault1", "vault1", "2"),
+            share("v1_folder_write", "Folder", "folder1", "vault1", "2"),
+            share("v2_folder_read", "Folder", "folder2", "vault2", "3"),
+        ];
+
+        const result = get_visible_shares(shares, false);
+        expect(result).toHaveLength(2);
+        expect(result).toContain("v1_write");
+        expect(result).toContain("v2_folder_read");
+    });
+
+    test("Should hide only the folder of a hidden folder share", () => {
+        const share = (share_id: string, target_type: "Vault" | "Folder", target_id: string, role: string, flags: number) => ({
+            share_id,
+            vault_id: "vault1",
+            target_type,
+            target_id,
+            role,
+            permissions: 0,
+            flags,
+            user_is_vault_owner: false,
+            is_group_share: false,
+            create_time: 0,
+        });
+
+        const shares = [
+            share("v1_read", "Vault", "vault1", "3", 0),
+            share("folder1_hidden", "Folder", "folder1", "2", 1),
+            share("folder2", "Folder", "folder2", "2", 0),
+        ];
+
+        const result = get_visible_shares(shares, true);
+        expect(result).toHaveLength(2);
+        expect(result).toContain("v1_read");
+        expect(result).toContain("folder2");
+    });
+
+    test("Should pick the best share to act on an item", () => {
+        const share = (share_id: string, target_type: "Vault" | "Folder" | "Item", target_id: string, role: string) => ({
+            share_id,
+            vault_id: "vault1",
+            target_type,
+            target_id,
+            role,
+            permissions: 0,
+            flags: 0,
+            user_is_vault_owner: false,
+            is_group_share: false,
+            create_time: 0,
+        });
+
+        // item1 sits in folder2, itself in folder1.
+        const shares = [
+            share("v1_read", "Vault", "vault1", "3"),
+            share("folder1_write", "Folder", "folder1", "2"),
+            share("folder2_write", "Folder", "folder2", "2"),
+            share("item1_read", "Item", "item1", "3"),
+        ];
+
+        expect(get_best_share(shares, "vault1", "Item", "item1", ["folder2", "folder1"])).toEqual("folder1_write");
+        expect(get_best_share(shares, "vault1", "Item", "item1", [])).toEqual("v1_read");
+        expect(get_best_share(shares, "vault2", "Item", "item1", [])).toBeUndefined();
+    });
+});
